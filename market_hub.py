@@ -96,7 +96,7 @@ def async_read(key,ttl,fn,*args):
     workers,cache,lock=kpool()
     with lock:
         for k in list(cache):
-            if isinstance(k,tuple) and k[0] in ('live','resolve') and k[1]<time.time()-3600:cache.pop(k,None)
+            if isinstance(k,tuple) and k[0] in ('live','resolve','minute') and k[1]<time.time()-3600:cache.pop(k,None)
         item=cache.setdefault(key,dict(next=0,data=None,at=0,err=''))
         f=item.get('job')
         if f and f.done():
@@ -118,6 +118,64 @@ def quote_pair(m):
     except (ValueError,KeyError,TypeError):pass
     return None
 
+MODES={'Standard':55,'Precision':65,'High confidence':70}
+def decision(q,p,level,agree):
+    side='YES' if q>=level/100 else 'NO' if q<=(100-level)/100 else 'PASS'
+    if side!='PASS' and agree and (p is None or not np.isfinite(p) or (q>=.5)!=(p>=.5)):return 'PASS'
+    return side
+
+def calc(df,level,agree,cost):
+    g=df[(df.prob>=level/100)|(df.prob<=(100-level)/100)]
+    if agree:g=g[g.model.notna()&((g.model>=.5)==(g.prob>=.5))]
+    hits=((g.prob>=.5)==g.result).astype(int)
+    net=100*(hits-g.ask)-cost
+    return {'Calls':len(g),'Correct':int(hits.sum()),'Accuracy':pct(hits.mean()) if len(g) else '—',
+            'Coverage':pct(len(g)/len(df)) if len(df) else '—','Priced':net.count(),
+            'Est. ¢ per priced call':round(float(net.mean()),2) if net.count() else None}
+
+def eligible(d):
+    return d[d.result.isin([0,1]) & d.prob.between(0,1) & (d.received>=d.start+60) & (d.received<d.start+120)].copy()
+
+def report(log,now,mode,confirm,cost):
+    st.subheader('Forward test • all modes')
+    st.caption('Only finalized contracts with a verified minute-one quote received before minute two count. Coverage uses those eligible quotes. Agreement requires an on-time opening forecast. At 50% the opening model favors YES.')
+    log=log.copy()
+    log.loc[~((log.recorded>=log.start)&(log.recorded<log.start+60)),'model']=np.nan
+    for name,t in MODES.items():
+        for agree in [False,True]:
+            log[name+(' + agree' if agree else '')]=[decision(q,p,t,agree) if pd.notna(q) and 60<=r-s<120 else 'Excluded' for q,p,r,s in zip(log.prob,log.model,log.received,log.start)]
+    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_1_forward.csv')
+    window=st.radio('Period',['24 hours','7 days','30 days'],horizontal=True)
+    selected=log[log.start>=now-{'24 hours':1,'7 days':7,'30 days':30}[window]*86400]
+    d=eligible(selected)
+    st.caption(f'{len(d)} eligible • {selected.result.isna().sum()} pending • {selected.result.notna().sum()-len(d)} excluded. All markets are tracked regardless of display filter.')
+    if d.empty:
+        st.info('Waiting for finalized on-time results. Keep this page active through the first two minutes of each interval.')
+        return
+    rows=[{'Mode':k,'Cutoff':str(t)+'%','Agreement':'Required' if a else 'Optional',**calc(d,t,a,cost)} for k,t in MODES.items() for a in [False,True]]
+    st.dataframe(rows,hide_index=True,width='stretch')
+    st.caption('Estimates assume one contract at the minute-close ask, or one minus the YES bid for NO, less your cost assumption. Historical quotes may no longer be executable. Missing asks are omitted from cost estimates.')
+    st.write('Selected mode by market')
+    st.dataframe([{'Market':n,**calc(g,MODES[mode],confirm,cost)} for n,g in d.groupby('name')],hide_index=True,width='stretch')
+    both=d[d.model.notna()]
+    if len(both):
+        same=(both.model>=.5)==(both.prob>=.5)
+        st.write('Same versus opposite direction at the selected cutoff')
+        st.dataframe([{'Direction':label,**calc(g,MODES[mode],False,cost)} for label,g in [('Same',both[same]),('Opposite',both[~same])]],hide_index=True)
+
+def minute_data(ids,s):
+    r=requests.get(API+'/candlesticks',params={'market_tickers':','.join(ids),'start_ts':s,'end_ts':s+60,'period_interval':1},timeout=14)
+    r.raise_for_status()
+    return read_bars(r.json()['markets'],s)
+def read_bars(bars,s):
+    out={}
+    for market in bars:
+        for b in market['candlesticks']:
+            if b['end_period_ts']!=s+60:continue
+            try:q=quote_pair({'yes_bid_dollars':b['yes_bid']['close_dollars'],'yes_ask_dollars':b['yes_ask']['close_dollars']})
+            except (KeyError,TypeError):continue
+            if q is not None:out[market["market_ticker"]]= (round(q,6),round(float(b["yes_ask"]["close_dollars"]) if q>=.5 else 1-float(b["yes_bid"]["close_dollars"]),6))
+    return out
 def settle(db,answers):
     for tick,n,s in db.execute('select ticker,name,start from matched where result is null').fetchall():
         m=answers.get(tick)
@@ -165,7 +223,7 @@ def chartline(history,s,target):
     return f'<svg viewBox="0 0 300 60" width="100%"><polyline points="{coords}" stroke="#55d6cb" fill="none" stroke-width="2"/></svg>'
 
 @st.fragment(run_every=10)
-def panel(group,focus):
+def panel(group,focus,mode,confirm,cost):
     now=int(time.time());s=now//900*900
     keys=[n for n in NAMES if SERIES[n]!='NONE']
     cur,at,error=async_read(('live',s),10,batch,tuple(k for n in keys for k in candidates(n,s)))
@@ -177,8 +235,17 @@ def panel(group,focus):
     py,_,pe=async_read('pyth',15,pyth,pk) if pk else ({},0,'')
     notices=[];cards={};sources=[];series={};rules={}
     if pe:notices.append('Pyth '+pe)
+    bars={}; problem=''
+    if now-s>=62 and cur:
+        wanted=tuple(sorted(m['ticker'] for n in keys if (m:=match(cur,n,s)) and m.get('status')=='active'))
+        if wanted:
+            bars,_,problem=async_read(('minute',s),15 if now-s<120 else 180,minute_data,wanted,s)
+            bars=bars or {}
+    if problem:st.caption('First-minute data unavailable. Retrying • '+problem)
     with sqlite3.connect(DB,timeout=10) as db:
         db.execute('create table if not exists matched(ticker text primary key,name text,start int,recorded int,model real,mid real,result int)')
+        db.execute('create table if not exists minute_v4(ticker text primary key,prob real,received int)')
+        db.execute('create table if not exists fills41(ticker text primary key,ask real)')
         pending=[x[0] for x in db.execute('select ticker from matched where result is null and start<? order by start desc',(s,))]
         if pending:
             j=(now//120)%((len(pending)+59)//60)
@@ -212,6 +279,7 @@ def panel(group,focus):
                 if hist:
                     p,count=conditional(hist,s,target)
                     series[n]=hist;line=chartline(hist,s,target)
+                if old and old[0] is None:old=None
                 if old:p=old[0]
                 stamp=int(time.time())
                 if p is not None and not old and s<=stamp<s+60 and 0<=stamp-at<=40 and at>=s:
@@ -222,8 +290,33 @@ def panel(group,focus):
                     status=f'YES {pct(p)} · NO {pct(1-p)}'
                     text+='<br>'+('Frozen • logged' if old else 'Late • excluded')
                 else:text+='<br>'+('History loading' if not hist else f'Insufficient history · {count} matches')
+            if n in keys and n in rules:
+                text+='<br>Opening model • '+status
+                val=bars.get(tick)
+                stamp=int(time.time())
+                if val is not None and s+60<=stamp<s+900:
+                    inserted=db.execute('insert or ignore into minute_v4 values(?,?,?)',(tick,val[0],stamp))
+                    if inserted.rowcount:db.execute('insert or ignore into fills41 values(?,?)',(tick,val[1]))
+                    db.execute('insert or ignore into matched values(?,?,?,?,?,?,NULL)',(tick,n,s,stamp,None,None))
+                entry=db.execute('select prob,received from minute_v4 where ticker=?',(tick,)).fetchone()
+                status='Waiting for minute 1' if stamp-s<62 else 'No verified minute quote'
+                color='#cad6ef'
+                if entry:
+                    q,received=entry
+                    ontime=s+60<=received<s+120
+                    frozen=old[0] if old and s<=old[1]<s+60 else None
+                    same=frozen is not None and (frozen>=.5)==(q>=.5)
+                    tag=('AGREE' if same else 'DISAGREE') if frozen is not None else 'Opening call missing'
+                    status=decision(q,frozen,MODES[mode],confirm) if ontime else 'LATE • excluded'
+                    reason='Below cutoff' if max(q,1-q)+1e-9<MODES[mode]/100 else 'Agreement required'
+                    color='#6be0bd' if status=='YES' else '#ff8b94' if status=='NO' else '#cad6ef'
+                    text+=f'<br>Minute 1 • YES {q:.1%} / NO {1-q:.1%}<br>{tag}'
+                    if frozen is not None:text+=f' · gap {abs(frozen-q)*100:.1f} pp'
+                    if status=='PASS':text+='<br>'+reason
+                    if ontime:
+                        text+='<br>'+' · '.join(f'{t}% {decision(q,frozen,t,confirm)}' for t in MODES.values())
             cards[n]=f'<section style="background:#102138;color:white;border-radius:14px;padding:15px"><b>{n}</b><div style="font-size:18px;color:{color};margin:7px 0">{status}</div>{line}<div style="color:#c6d6e9;font-size:13px">{text}<br>{src} · {escape(cause)}</div></section>'
-        log=pd.read_sql_query('select * from matched order by start desc',db)
+        log=pd.read_sql_query('select m.*,v.prob,v.received,f.ask from matched m left join minute_v4 v using(ticker) left join fills41 f using(ticker) order by start desc',db)
     for g,names in GROUPS.items():
         if group not in ('All',g):continue
         st.subheader(g)
@@ -243,35 +336,23 @@ def panel(group,focus):
     with st.expander('Reference feed status'):
         st.dataframe(sources,hide_index=True)
         if notices:st.caption('Retrying • '+', '.join(notices))
-    st.subheader('Forward accuracy • finalized Kalshi contracts')
-    st.download_button('Export V3 forecasts',log.to_csv(index=False),'v3_results.csv')
-    window=st.radio('Period',['24 hours','7 days','30 days'],horizontal=True)
-    selected=log[log.start>=now-{'24 hours':1,'7 days':7,'30 days':30}[window]*86400]
-    done=selected.dropna(subset=['result'])
-    st.caption(f'{len(done)} resolved · {len(selected)-len(done)} pending. Model and midpoint scores use the same matched rows. Lower Brier is better.')
-    rows=[]
-    for n,g in done.groupby('name'):
-        pair=g.dropna(subset=['mid'])
-        row={'Market':n,'Scored':len(g),'All accuracy':pct(((g.model>=.5)==g.result).mean()),'Matched':len(pair)}
-        for k in ['model','mid']:
-            if len(pair):
-                row[k+' accuracy']=pct(((pair[k]>=.5)==pair.result).mean())
-                row[k+' Brier']=round(float(((pair[k]-pair.result)**2).mean()),4)
-        rows.append(row)
-    if rows:st.dataframe(rows,hide_index=True)
-    else:st.info('Keep the dashboard active through the next interval. No completed V3 forecasts in this period yet.')
+    report(log,now,mode,confirm,cost)
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V3.1',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V3.1')
+    st.set_page_config(page_title='Market Hub PRO V4.1',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.1')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
     with right:countdown()
-    st.warning('Experimental • BTC historical check 47.3% vs 50.7% for the rolling majority. No demonstrated advantage.')
-    st.caption('Estimates use Kalshi targets and settled results. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
+    st.warning('Paper research • Minute 1 uses Kalshi pricing with about 14 minutes left. It has no demonstrated edge over market prices.')
+    st.caption('Headline = frozen first-minute YES midpoint. PASS between 45% and 55%. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
     a,b=st.columns(2)
     group=a.selectbox('Show',['All']+list(GROUPS))
     focus=b.selectbox('Detailed target chart',[n for n in NAMES if SERIES[n]!='NONE'])
-    panel(group,focus)
+    mode=st.radio('Minimum market midpoint',list(MODES),index=2,format_func=lambda k:f'{k} · {MODES[k]}%',horizontal=True)
+    confirm=st.checkbox('Require agreement with the on-time opening model',value=True)
+    cost=st.number_input('Assumed costs per contract in cents (0 = before fees)',0.,100.,0.,.1)
+    st.caption('All six combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open before the interval begins.')
+    panel(group,focus,mode,confirm,cost)
     with st.expander('Forecast method'):
-        st.write('The estimate counts YES outcomes among up to 300 prior finalized contracts with the same two successive 45-minute changes in opening-target direction. It needs 30 matches and adds ten YES and ten NO for smoothing. Missing reference data does not enter the estimate. The YES midpoint is a comparison only. Quotes with spreads above 15 cents or missing sides are excluded. Only forecasts first saved in the opening minute are scored. Export regularly. Local history can reset.')
+        st.write('The midpoint averages the YES bid and ask at the end of minute one. Ignore missing, crossed or wider than 15 cent spreads. A headline YES requires at least 55%, NO at most 45%. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending 60 seconds after opening qualify. No orders are placed. Export often as storage can reset.')
 if __name__=='__main__':main()
