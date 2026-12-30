@@ -48,9 +48,18 @@ def ticker(n,s):
     end=pd.Timestamp(s+900,unit='s',tz='UTC').tz_convert(ET)
     return 'KX'+SERIES[n]+'15M-'+end.strftime('%y%b%d%H%M-%M').upper()
 
+def candidates(n,s):
+    t=ticker(n,s)
+    if '/' not in n:return (t,)
+    return tuple(t[:-2]+suffix for suffix in ('00','15','30','45'))
+
+def match(cur,n,s):
+    hits=[cur[k] for k in candidates(n,s) if k in cur and valid(cur[k],n,s)]
+    return hits[0] if len(hits)==1 else None
+
 def epoch(x):return int(pd.Timestamp(x).timestamp())
 def valid(m,n,s):
-    return (m.get('ticker')==ticker(n,s) and epoch(m['open_time'])==s and epoch(m['close_time'])==s+900
+    return (m.get('ticker') in candidates(n,s) and epoch(m['open_time'])==s and epoch(m['close_time'])==s+900
         and m.get('strike_type')=='greater_or_equal' and 'at least' in m.get('rules_primary','').lower())
 def batch(ids):
     r=requests.get(API,params={'tickers':','.join(ids),'limit':100},timeout=10)
@@ -159,7 +168,7 @@ def chartline(history,s,target):
 def panel(group,focus):
     now=int(time.time());s=now//900*900
     keys=[n for n in NAMES if SERIES[n]!='NONE']
-    cur,at,error=async_read(('live',s),10,batch,tuple(ticker(n,s) for n in keys))
+    cur,at,error=async_read(('live',s),10,batch,tuple(k for n in keys for k in candidates(n,s)))
     if now-at>40:cur=None
     st.subheader(label(pd.Timestamp(s,unit='s',tz='UTC'))+' ET  /  15 minutes')
     if not cur:st.info('Checking current Kalshi contracts. Estimates hidden until verified. '+error)
@@ -189,7 +198,7 @@ def panel(group,focus):
                 age=now-ref[1]
                 cause=f'{ref[0]:.8g} · {age}s' if 0<=age<=45 else 'Stale • hidden'
             sources.append({'Instrument':n,'Reference':src,'Value · age or status':cause})
-            tick=ticker(n,s);m=(cur or {}).get(tick)
+            m=match(cur or {},n,s);tick=m['ticker'] if m else ticker(n,s)
             text='No verified open market';line='';status='WAIT';color='#b8c8db'
             if SERIES[n]=='NONE':text='Reference only • no verified 20-year contract'
             elif m and valid(m,n,s) and m.get('status')=='active' and m.get('floor_strike') is not None:
@@ -253,8 +262,8 @@ def panel(group,focus):
     else:st.info('Keep the dashboard active through the next interval. No completed V3 forecasts in this period yet.')
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V3',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V3')
+    st.set_page_config(page_title='Market Hub PRO V3.1',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V3.1')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
     with right:countdown()
     st.warning('Experimental • BTC historical check 47.3% vs 50.7% for the rolling majority. No demonstrated advantage.')
