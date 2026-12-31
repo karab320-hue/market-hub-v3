@@ -96,7 +96,11 @@ def async_read(key,ttl,fn,*args):
     workers,cache,lock=kpool()
     with lock:
         for k in list(cache):
-            if isinstance(k,tuple) and k[0] in ('live','resolve','minute','hist') and k[1]<time.time()-3600:cache.pop(k,None)
+            if not isinstance(k,tuple) or not k or k[0] not in ('live','resolve','minute','hist'):
+                continue
+            # V4.2 history keys held the instrument name instead of an epoch.
+            if len(k)<2 or not isinstance(k[1],(int,float)) or k[1]<time.time()-3600:
+                cache.pop(k,None)
         item=cache.setdefault(key,dict(next=0,data=None,at=0,err=''))
         f=item.get('job')
         if f and f.done():
@@ -378,8 +382,8 @@ def results(mode,confirm,cost):
     report(log,int(time.time()),mode,confirm,cost)
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V4.3',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.3')
+    st.set_page_config(page_title='Market Hub PRO V4.3.1',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.3.1')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
 
     st.warning('Paper research • Minute 1 uses Kalshi pricing with about 14 minutes left. It has no demonstrated edge over market prices.')
