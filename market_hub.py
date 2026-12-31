@@ -144,7 +144,7 @@ def report(log,now,mode,confirm,cost):
     for name,t in MODES.items():
         for agree in [False,True]:
             log[name+(' + agree' if agree else '')]=[decision(q,p,t,agree) if pd.notna(q) and 60<=r-s<120 else 'Excluded' for q,p,r,s in zip(log.prob,log.model,log.received,log.start)]
-    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_1_forward.csv')
+    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_2_forward.csv')
     window=st.radio('Period',['24 hours','7 days','30 days'],horizontal=True)
     selected=log[log.start>=now-{'24 hours':1,'7 days':7,'30 days':30}[window]*86400]
     d=eligible(selected)
@@ -182,10 +182,9 @@ def settle(db,answers):
         if m and valid(m,n,s) and m['status']=='finalized' and m.get('result') in ('yes','no'):
             db.execute('update matched set result=? where ticker=?',(int(m['result']=='yes'),tick))
 
-@st.fragment(run_every=1)
-def countdown():
-    s=900-int(time.time())%900
-    st.metric('Next interval',f'{s//60:02}:{s%60:02}')
+def interval(now):
+    start=now//900*900
+    return start,start+900-now
 
 def cf(n,k,pem):
     import base64
@@ -222,13 +221,29 @@ def chartline(history,s,target):
     coords=' '.join(f'{j*300/(len(vals)-1):.1f},{55-(v-lo)*50/span:.1f}' for j,v in enumerate(vals))
     return f'<svg viewBox="0 0 300 60" width="100%"><polyline points="{coords}" stroke="#55d6cb" fill="none" stroke-width="2"/></svg>'
 
-@st.fragment(run_every=10)
+@st.fragment(run_every=1)
 def panel(group,focus,mode,confirm,cost):
-    now=int(time.time());s=now//900*900
+    now=int(time.time())
+    s,left=interval(now)
+    body=st.empty()
+    # Clear the previous interval before rendering a new timer or signal.
+    if st.session_state.get('display_start')!=s:
+        body.info('Checking the new Kalshi interval…')
+        st.session_state.display_start=s
+    with body.container():
+        render(group,focus,mode,confirm,cost,now,s,left)
+    if interval(int(time.time()))[0]!=s:
+        body.info('Interval closed. Checking the next contract…')
+        st.rerun()
+
+def render(group,focus,mode,confirm,cost,now,s,left):
     keys=[n for n in NAMES if SERIES[n]!='NONE']
     cur,at,error=async_read(('live',s),10,batch,tuple(k for n in keys for k in candidates(n,s)))
     if now-at>40:cur=None
-    st.subheader(label(pd.Timestamp(s,unit='s',tz='UTC'))+' ET  /  15 minutes')
+    heading,timer=st.columns([4,1])
+    start=pd.Timestamp(s,unit='s',tz='UTC')
+    heading.subheader(label(start)+' – '+(start+Q).tz_convert(ET).strftime('%I:%M %p %Z'))
+    timer.metric('Next interval',f'{left//60:02}:{left%60:02}')
     if not cur:st.info('Checking current Kalshi contracts. Estimates hidden until verified. '+error)
     else:st.caption(f'Kalshi snapshot fetched {now-at}s ago • YES includes equality • bid/ask snapshot age does not establish the last trade time.')
     pk=secret('PYTH_API_KEY');kid=secret('KALSHI_KEY_ID');pem=secret('KALSHI_PRIVATE_KEY')
@@ -316,7 +331,8 @@ def panel(group,focus,mode,confirm,cost):
                     if ontime:
                         text+='<br>'+' · '.join(f'{t}% {decision(q,frozen,t,confirm)}' for t in MODES.values())
             cards[n]=f'<section style="background:#102138;color:white;border-radius:14px;padding:15px"><b>{n}</b><div style="font-size:18px;color:{color};margin:7px 0">{status}</div>{line}<div style="color:#c6d6e9;font-size:13px">{text}<br>{src} · {escape(cause)}</div></section>'
-        log=pd.read_sql_query('select m.*,v.prob,v.received,f.ask from matched m left join minute_v4 v using(ticker) left join fills41 f using(ticker) order by start desc',db)
+
+    if int(time.time())>=s+900:return
     for g,names in GROUPS.items():
         if group not in ('All',g):continue
         st.subheader(g)
@@ -336,13 +352,17 @@ def panel(group,focus,mode,confirm,cost):
     with st.expander('Reference feed status'):
         st.dataframe(sources,hide_index=True)
         if notices:st.caption('Retrying • '+', '.join(notices))
-    report(log,now,mode,confirm,cost)
+@st.fragment(run_every=15)
+def results(mode,confirm,cost):
+    with sqlite3.connect(DB,timeout=10) as db:
+        log=pd.read_sql_query('select m.*,v.prob,v.received,f.ask from matched m left join minute_v4 v using(ticker) left join fills41 f using(ticker) order by start desc',db)
+    report(log,int(time.time()),mode,confirm,cost)
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V4.1',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.1')
+    st.set_page_config(page_title='Market Hub PRO V4.2',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.2')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
-    with right:countdown()
+
     st.warning('Paper research • Minute 1 uses Kalshi pricing with about 14 minutes left. It has no demonstrated edge over market prices.')
     st.caption('Headline = frozen first-minute YES midpoint. PASS between 45% and 55%. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
     a,b=st.columns(2)
@@ -353,6 +373,7 @@ def main():
     cost=st.number_input('Assumed costs per contract in cents (0 = before fees)',0.,100.,0.,.1)
     st.caption('All six combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open before the interval begins.')
     panel(group,focus,mode,confirm,cost)
+    results(mode,confirm,cost)
     with st.expander('Forecast method'):
         st.write('The midpoint averages the YES bid and ask at the end of minute one. Ignore missing, crossed or wider than 15 cent spreads. A headline YES requires at least 55%, NO at most 45%. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending 60 seconds after opening qualify. No orders are placed. Export often as storage can reset.')
 if __name__=='__main__':main()
