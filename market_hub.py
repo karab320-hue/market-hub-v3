@@ -123,6 +123,8 @@ def quote_pair(m):
     return None
 
 MODES={'Standard':55,'Precision':65,'High confidence':70,'Selective':75}
+MINUTES={'Standard':4,'Precision':3,'High confidence':3,'Selective':4}
+
 def decision(q,p,level,agree):
     side='YES' if q>=level/100 else 'NO' if q<=(100-level)/100 else 'PASS'
     if side!='PASS' and agree and (p is None or not np.isfinite(p) or p==.5 or (q>=.5)!=(p>=.5)):return 'PASS'
@@ -145,25 +147,28 @@ def calc(df,level,agree,cost):
             'Est. ¢ per priced call':round(float(net.mean()),2) if net.count() else None}
 
 def eligible(d):
-    return d[d.result.isin([0,1]) & d.prob.between(0,1) & (d.received>=d.start+60) & (d.received<d.start+120)].copy()
+    return d[d.result.isin([0,1]) & d.prob.between(0,1) & (d.received>=d.start+d.minute*60) & (d.received<d.start+(d.minute+1)*60)].copy()
 
 def report(log,now,mode,confirm,cost):
     st.subheader('Forward test • all modes')
-    st.caption('Only finalized contracts with a verified minute-one quote received before minute two count. Coverage uses those eligible quotes. Agreement requires an on-time opening forecast. A 50/50 opening estimate is neutral. Results replay each filter on stored quotes, including earlier versions.')
+    st.caption('Each mode uses its own completed minute, received within the following 60 seconds. Only finalized results count. Coverage uses those eligible quotes. Agreement requires an on-time opening forecast. A 50/50 opening estimate is neutral. Results replay each filter on stored quotes, before any live price changes.')
     log=log.copy()
     log.loc[~((log.recorded>=log.start)&(log.recorded<log.start+60)),'model']=np.nan
     for name,t in MODES.items():
         for agree in [False,True]:
-            log[name+(' + agree' if agree else '')]=[decision(q,p,t,agree) if pd.notna(q) and 60<=r-s<120 else 'Excluded' for q,p,r,s in zip(log.prob,log.model,log.received,log.start)]
-    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_3_forward.csv')
+            log[name+(' + agree' if agree else '')]=[decision(q,p,t,agree) if pd.notna(q) and m==MINUTES[name] and 0<=r-s-60*m<60 else 'Excluded' for q,p,r,s,m in zip(log.prob,log.model,log.received,log.start,log.minute)]
+    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_4_forward.csv')
     window=st.radio('Period',['24 hours','7 days','30 days'],horizontal=True)
     selected=log[log.start>=now-{'24 hours':1,'7 days':7,'30 days':30}[window]*86400]
+    all_modes=eligible(selected)
+    selected=selected[selected.minute==MINUTES[mode]]
     d=eligible(selected)
     st.caption(f'{len(d)} eligible • {selected.result.isna().sum()} pending • {selected.result.notna().sum()-len(d)} excluded. All markets are tracked regardless of display filter.')
+    rows=[{'Mode':k,'Minute':MINUTES[k],'Cutoff':str(t)+'%','Agreement':'Required' if a else 'Optional',**calc(all_modes[all_modes.minute==MINUTES[k]],t,a,cost)} for k,t in MODES.items() for a in [False,True]]
+    st.dataframe(rows,hide_index=True,width='stretch')
     if d.empty:
-        st.info('Waiting for finalized on-time results. Keep this page active through the first two minutes of each interval.')
+        st.info('Waiting for finalized on-time results. Keep this page active through the first five minutes of each interval.')
         return
-    rows=[{'Mode':k,'Cutoff':str(t)+'%','Agreement':'Required' if a else 'Optional',**calc(d,t,a,cost)} for k,t in MODES.items() for a in [False,True]]
     key=mode+(' + agree' if confirm else '')
     recent=d[d[key].isin(['YES','NO'])].sort_values('start',ascending=False).head(50).copy()
     if len(recent):
@@ -174,7 +179,6 @@ def report(log,now,mode,confirm,cost):
         st.caption('Scores include original calls even if the quote later changed or the card expired. Ties in opening time share the same interval.')
         with st.expander('Review individual results'):
             st.dataframe(recent[['Open ET','name',key,'Outcome','Correct']],hide_index=True)
-    st.dataframe(rows,hide_index=True,width='stretch')
     st.caption('Estimates assume one contract at the minute-close ask, or one minus the YES bid for NO, less your cost assumption. Historical quotes may no longer be executable. Missing asks are omitted from cost estimates.')
     st.write('Selected mode by market')
     st.dataframe([{'Market':n,**calc(g,MODES[mode],confirm,cost)} for n,g in d.groupby('name')],hide_index=True,width='stretch')
@@ -272,16 +276,21 @@ def render(group,focus,mode,confirm,cost,now,s,left):
     notices=[];cards={};sources=[];series={};rules={}
     if pe:notices.append('Pyth '+pe)
     bars={}; problem=''
-    if now-s>=62 and cur:
+    minute=MINUTES[mode]
+    due=s+minute*60
+    active=(now-s)//60
+    st.caption(f'{mode} • minute {minute} • {(start+pd.Timedelta(minutes=minute)).tz_convert(ET):%I:%M:%S %p} ET • expires 60 seconds later')
+    if active in (3,4) and now-s>=active*60+2 and cur:
         wanted=tuple(sorted(m['ticker'] for n in keys if (m:=match(cur,n,s)) and m.get('status')=='active'))
         if wanted:
-            bars,_,problem=async_read(('minute',s),15 if now-s<120 else 180,minute_data,wanted,s)
+            bars,_,problem=async_read(('minute',s,active),10,minute_data,wanted,s+(active-1)*60)
             bars=bars or {}
-    if problem:st.caption('First-minute data unavailable. Retrying • '+problem)
+    if problem:st.caption('Checkpoint data unavailable. Retrying • '+problem)
     with sqlite3.connect(DB,timeout=10) as db:
         db.execute('create table if not exists matched(ticker text primary key,name text,start int,recorded int,model real,mid real,result int)')
         db.execute('create table if not exists minute_v4(ticker text primary key,prob real,received int)')
         db.execute('create table if not exists fills41(ticker text primary key,ask real)')
+        db.execute('create table if not exists checkpoints44(ticker text,minute integer,prob real,received integer,ask real,primary key(ticker,minute))')
         pending=[x[0] for x in db.execute('select ticker from matched where result is null and start<? order by start desc',(s,))]
         if pending:
             j=(now//120)%((len(pending)+59)//60)
@@ -330,29 +339,28 @@ def render(group,focus,mode,confirm,cost,now,s,left):
                 text+='<br>Opening model • '+status
                 val=bars.get(tick)
                 stamp=int(time.time())
-                if val is not None and s+60<=stamp<s+900:
-                    inserted=db.execute('insert or ignore into minute_v4 values(?,?,?)',(tick,val[0],stamp))
-                    if inserted.rowcount:db.execute('insert or ignore into fills41 values(?,?)',(tick,val[1]))
+                if val is not None and active in (3,4) and 0<=stamp-s-active*60<60:
+                    db.execute('insert or ignore into checkpoints44 values(?,?,?,?,?)',(tick,active,val[0],stamp,val[1]))
                     db.execute('insert or ignore into matched values(?,?,?,?,?,?,NULL)',(tick,n,s,stamp,None,None))
-                entry=db.execute('select prob,received from minute_v4 where ticker=?',(tick,)).fetchone()
-                status='Waiting for minute 1' if stamp-s<62 else 'No verified minute quote'
+                entry=db.execute('select prob,received from checkpoints44 where ticker=? and minute=?',(tick,minute)).fetchone()
+                status=f'Waiting for minute {minute}' if stamp<due+2 else ('EXPIRED' if stamp>=due+60 else 'Checking candle')
                 color='#cad6ef'
                 if entry:
                     q,received=entry
-                    ontime=s+60<=received<s+120
+                    ontime=due<=received<due+60
                     frozen=old[0] if old and s<=old[1]<s+60 else None
                     same=frozen is not None and frozen!=.5 and (frozen>=.5)==(q>=.5)
                     tag='NEUTRAL' if frozen==.5 else ('AGREE' if same else 'DISAGREE') if frozen is not None else 'Opening call missing'
                     status=decision(q,frozen,MODES[mode],confirm) if ontime else 'LATE • excluded'
                     original=status
-                    status=display_call(original,stamp-s,mid,stamp-at,MODES[mode])
+                    status=display_call(original,stamp-due+60,mid if at>=due else None,stamp-at,MODES[mode])
                     reason='Below cutoff' if max(q,1-q)+1e-9<MODES[mode]/100 else 'Agreement required'
                     color='#6be0bd' if status=='YES' else '#ff8b94' if status=='NO' else '#cad6ef'
-                    text+=f'<br>Minute 1 • YES {q:.1%} / NO {1-q:.1%}<br>{tag}'
+                    text+=f'<br>Minute {minute} • YES {q:.1%} / NO {1-q:.1%}<br>{tag}'
                     if frozen is not None:text+=f' · gap {abs(frozen-q)*100:.1f} pp'
                     if status=='PASS':text+='<br>'+reason
                     if ontime and original in ('YES','NO'):
-                        text+=f'<br>Recorded at minute 1 • {original}'
+                        text+=f'<br>Recorded at minute {minute} • {original}'
             cards[n]=f'<section style="background:#102138;color:white;border-radius:14px;padding:15px"><b>{n}</b><div style="font-size:18px;color:{color};margin:7px 0">{status}</div>{line}<div style="color:#c6d6e9;font-size:13px">{text}<br>{src} · {escape(cause)}</div></section>'
 
     if int(time.time())>=s+900:return
@@ -378,25 +386,27 @@ def render(group,focus,mode,confirm,cost,now,s,left):
 @st.fragment(run_every=15)
 def results(mode,confirm,cost):
     with sqlite3.connect(DB,timeout=10) as db:
-        log=pd.read_sql_query('select m.*,v.prob,v.received,f.ask from matched m left join minute_v4 v using(ticker) left join fills41 f using(ticker) order by start desc',db)
+        log=pd.read_sql_query('select m.*,c.minute,c.prob,c.received,c.ask from matched m join checkpoints44 c using(ticker) order by start desc',db)
+        legacy=pd.read_sql_query('select m.*,v.prob,v.received,f.ask from matched m join minute_v4 v using(ticker) left join fills41 f using(ticker) order by start desc',db)
+    if not legacy.empty:st.download_button('Export earlier minute-one history',legacy.to_csv(index=False),'minute_one.csv')
     report(log,int(time.time()),mode,confirm,cost)
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V4.3.1',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.3.1')
+    st.set_page_config(page_title='Market Hub PRO V4.4',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.4')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
 
-    st.warning('Paper research • Minute 1 uses Kalshi pricing with about 14 minutes left. It has no demonstrated edge over market prices.')
-    st.caption('Signals expire two minutes after opening. A changed or unavailable quote hides the signal. Percentages are market prices, not measured accuracy. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
+    st.warning('Paper research • Precision and High confidence use minute 3. Standard and Selective use minute 4. It has no demonstrated edge over market prices.')
+    st.caption('Signals expire one minute after their checkpoint. A changed or unavailable quote hides the signal. Percentages are market prices, not measured accuracy. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
     a,b=st.columns(2)
     group=a.selectbox('Show',['All']+list(GROUPS))
     focus=b.selectbox('Detailed target chart',[n for n in NAMES if SERIES[n]!='NONE'])
     mode=st.radio('Minimum market midpoint',list(MODES),index=3,format_func=lambda k:f'{k} · {MODES[k]}%',horizontal=True)
     confirm=st.checkbox('Require agreement with the on-time opening model',value=True)
     cost=st.number_input('Assumed costs per contract in cents (0 = before fees)',0.,100.,0.,.1)
-    st.caption('All eight combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open before the interval begins.')
+    st.caption('All eight combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open from before the interval through minute five.')
     panel(group,focus,mode,confirm,cost)
     results(mode,confirm,cost)
     with st.expander('Forecast method'):
-        st.write('The midpoint averages the YES bid and ask at the end of minute one. Ignore missing, crossed or wider than 15 cent spreads. The selected cutoff applies to both the minute-one midpoint and the latest snapshot. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending 60 seconds after opening qualify. No orders are placed. Export often as storage can reset.')
+        st.write('The midpoint averages the YES bid and ask at the selected checkpoint. Ignore missing, crossed or wider than 15 cent spreads. The selected cutoff applies to both the checkpoint midpoint and the latest snapshot. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending at the scheduled checkpoint qualify. No orders are placed. Export often as storage can reset.')
 if __name__=='__main__':main()
