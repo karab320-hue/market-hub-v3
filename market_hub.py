@@ -96,7 +96,7 @@ def async_read(key,ttl,fn,*args):
     workers,cache,lock=kpool()
     with lock:
         for k in list(cache):
-            if isinstance(k,tuple) and k[0] in ('live','resolve','minute') and k[1]<time.time()-3600:cache.pop(k,None)
+            if isinstance(k,tuple) and k[0] in ('live','resolve','minute','hist') and k[1]<time.time()-3600:cache.pop(k,None)
         item=cache.setdefault(key,dict(next=0,data=None,at=0,err=''))
         f=item.get('job')
         if f and f.done():
@@ -118,15 +118,22 @@ def quote_pair(m):
     except (ValueError,KeyError,TypeError):pass
     return None
 
-MODES={'Standard':55,'Precision':65,'High confidence':70}
+MODES={'Standard':55,'Precision':65,'High confidence':70,'Selective':75}
 def decision(q,p,level,agree):
     side='YES' if q>=level/100 else 'NO' if q<=(100-level)/100 else 'PASS'
-    if side!='PASS' and agree and (p is None or not np.isfinite(p) or (q>=.5)!=(p>=.5)):return 'PASS'
+    if side!='PASS' and agree and (p is None or not np.isfinite(p) or p==.5 or (q>=.5)!=(p>=.5)):return 'PASS'
     return side
+
+def display_call(call,elapsed,mid,age,level):
+    if call not in ('YES','NO'):return call
+    if elapsed>=120:return 'EXPIRED'
+    if elapsed<60 or mid is None or not 0<=age<=20:return 'WAIT • checking quote'
+    if decision(mid,None,level,False)!=call:return 'PASS • price changed'
+    return call
 
 def calc(df,level,agree,cost):
     g=df[(df.prob>=level/100)|(df.prob<=(100-level)/100)]
-    if agree:g=g[g.model.notna()&((g.model>=.5)==(g.prob>=.5))]
+    if agree:g=g[g.model.notna()&(g.model!=.5)&((g.model>=.5)==(g.prob>=.5))]
     hits=((g.prob>=.5)==g.result).astype(int)
     net=100*(hits-g.ask)-cost
     return {'Calls':len(g),'Correct':int(hits.sum()),'Accuracy':pct(hits.mean()) if len(g) else '—',
@@ -138,13 +145,13 @@ def eligible(d):
 
 def report(log,now,mode,confirm,cost):
     st.subheader('Forward test • all modes')
-    st.caption('Only finalized contracts with a verified minute-one quote received before minute two count. Coverage uses those eligible quotes. Agreement requires an on-time opening forecast. At 50% the opening model favors YES.')
+    st.caption('Only finalized contracts with a verified minute-one quote received before minute two count. Coverage uses those eligible quotes. Agreement requires an on-time opening forecast. A 50/50 opening estimate is neutral. Results replay each filter on stored quotes, including earlier versions.')
     log=log.copy()
     log.loc[~((log.recorded>=log.start)&(log.recorded<log.start+60)),'model']=np.nan
     for name,t in MODES.items():
         for agree in [False,True]:
             log[name+(' + agree' if agree else '')]=[decision(q,p,t,agree) if pd.notna(q) and 60<=r-s<120 else 'Excluded' for q,p,r,s in zip(log.prob,log.model,log.received,log.start)]
-    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_2_forward.csv')
+    st.download_button('Export all forecasts and modes',log.to_csv(index=False),'V4_3_forward.csv')
     window=st.radio('Period',['24 hours','7 days','30 days'],horizontal=True)
     selected=log[log.start>=now-{'24 hours':1,'7 days':7,'30 days':30}[window]*86400]
     d=eligible(selected)
@@ -153,11 +160,21 @@ def report(log,now,mode,confirm,cost):
         st.info('Waiting for finalized on-time results. Keep this page active through the first two minutes of each interval.')
         return
     rows=[{'Mode':k,'Cutoff':str(t)+'%','Agreement':'Required' if a else 'Optional',**calc(d,t,a,cost)} for k,t in MODES.items() for a in [False,True]]
+    key=mode+(' + agree' if confirm else '')
+    recent=d[d[key].isin(['YES','NO'])].sort_values('start',ascending=False).head(50).copy()
+    if len(recent):
+        recent['Outcome']=np.where(recent.result==1,'YES','NO')
+        recent['Correct']=recent[key]==recent.Outcome
+        recent['Open ET']=pd.to_datetime(recent.start,unit='s',utc=True).dt.tz_convert(ET).dt.strftime('%b %d %H:%M')
+        st.write(f"Last {len(recent)} settled calls under these filters • {recent.Correct.sum()} correct • {recent.Correct.mean():.1%}")
+        st.caption('Scores include original calls even if the quote later changed or the card expired. Ties in opening time share the same interval.')
+        with st.expander('Review individual results'):
+            st.dataframe(recent[['Open ET','name',key,'Outcome','Correct']],hide_index=True)
     st.dataframe(rows,hide_index=True,width='stretch')
     st.caption('Estimates assume one contract at the minute-close ask, or one minus the YES bid for NO, less your cost assumption. Historical quotes may no longer be executable. Missing asks are omitted from cost estimates.')
     st.write('Selected mode by market')
     st.dataframe([{'Market':n,**calc(g,MODES[mode],confirm,cost)} for n,g in d.groupby('name')],hide_index=True,width='stretch')
-    both=d[d.model.notna()]
+    both=d[d.model.notna() & (d.model!=.5)]
     if len(both):
         same=(both.model>=.5)==(both.prob>=.5)
         st.write('Same versus opposite direction at the selected cutoff')
@@ -285,7 +302,7 @@ def render(group,focus,mode,confirm,cost,now,s,left):
             if SERIES[n]=='NONE':text='Reference only • no verified 20-year contract'
             elif m and valid(m,n,s) and m.get('status')=='active' and m.get('floor_strike') is not None:
                 rules[n]=m;target=float(m['floor_strike'])
-                hist,_,he=async_read(('hist',n),450,kmodel,n,s)
+                hist,_,he=async_read(('hist',s,n),900,kmodel,n,s)
                 if he:notices.append(n+' history '+he)
                 mid=quote_pair(m)
                 text=f'Target {target:.8g} · YES midpoint {pct(mid)}'
@@ -320,16 +337,18 @@ def render(group,focus,mode,confirm,cost,now,s,left):
                     q,received=entry
                     ontime=s+60<=received<s+120
                     frozen=old[0] if old and s<=old[1]<s+60 else None
-                    same=frozen is not None and (frozen>=.5)==(q>=.5)
-                    tag=('AGREE' if same else 'DISAGREE') if frozen is not None else 'Opening call missing'
+                    same=frozen is not None and frozen!=.5 and (frozen>=.5)==(q>=.5)
+                    tag='NEUTRAL' if frozen==.5 else ('AGREE' if same else 'DISAGREE') if frozen is not None else 'Opening call missing'
                     status=decision(q,frozen,MODES[mode],confirm) if ontime else 'LATE • excluded'
+                    original=status
+                    status=display_call(original,stamp-s,mid,stamp-at,MODES[mode])
                     reason='Below cutoff' if max(q,1-q)+1e-9<MODES[mode]/100 else 'Agreement required'
                     color='#6be0bd' if status=='YES' else '#ff8b94' if status=='NO' else '#cad6ef'
                     text+=f'<br>Minute 1 • YES {q:.1%} / NO {1-q:.1%}<br>{tag}'
                     if frozen is not None:text+=f' · gap {abs(frozen-q)*100:.1f} pp'
                     if status=='PASS':text+='<br>'+reason
-                    if ontime:
-                        text+='<br>'+' · '.join(f'{t}% {decision(q,frozen,t,confirm)}' for t in MODES.values())
+                    if ontime and original in ('YES','NO'):
+                        text+=f'<br>Recorded at minute 1 • {original}'
             cards[n]=f'<section style="background:#102138;color:white;border-radius:14px;padding:15px"><b>{n}</b><div style="font-size:18px;color:{color};margin:7px 0">{status}</div>{line}<div style="color:#c6d6e9;font-size:13px">{text}<br>{src} · {escape(cause)}</div></section>'
 
     if int(time.time())>=s+900:return
@@ -359,21 +378,21 @@ def results(mode,confirm,cost):
     report(log,int(time.time()),mode,confirm,cost)
 
 def main():
-    st.set_page_config(page_title='Market Hub PRO V4.2',layout='wide')
-    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.2')
+    st.set_page_config(page_title='Market Hub PRO V4.3',layout='wide')
+    left,right=st.columns([4,1]);left.title('Market Hub PRO V4.3')
     left.caption('KALSHI   /   15 MINUTES   /   EASTERN TIME   /   PAPER RESEARCH')
 
     st.warning('Paper research • Minute 1 uses Kalshi pricing with about 14 minutes left. It has no demonstrated edge over market prices.')
-    st.caption('Headline = frozen first-minute YES midpoint. PASS between 45% and 55%. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
+    st.caption('Signals expire two minutes after opening. A changed or unavailable quote hides the signal. Percentages are market prices, not measured accuracy. Opening model shown below for comparison. Lines show past opening targets, not live spot prices. Optional authenticated quotes are reference only. Treasury contracts track yields.')
     a,b=st.columns(2)
     group=a.selectbox('Show',['All']+list(GROUPS))
     focus=b.selectbox('Detailed target chart',[n for n in NAMES if SERIES[n]!='NONE'])
-    mode=st.radio('Minimum market midpoint',list(MODES),index=2,format_func=lambda k:f'{k} · {MODES[k]}%',horizontal=True)
+    mode=st.radio('Minimum market midpoint',list(MODES),index=3,format_func=lambda k:f'{k} · {MODES[k]}%',horizontal=True)
     confirm=st.checkbox('Require agreement with the on-time opening model',value=True)
     cost=st.number_input('Assumed costs per contract in cents (0 = before fees)',0.,100.,0.,.1)
-    st.caption('All six combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open before the interval begins.')
+    st.caption('All eight combinations are tracked. PASS means the selected filters were not met. A late opening estimate cannot confirm a signal. Keep the dashboard open before the interval begins.')
     panel(group,focus,mode,confirm,cost)
     results(mode,confirm,cost)
     with st.expander('Forecast method'):
-        st.write('The midpoint averages the YES bid and ask at the end of minute one. Ignore missing, crossed or wider than 15 cent spreads. A headline YES requires at least 55%, NO at most 45%. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending 60 seconds after opening qualify. No orders are placed. Export often as storage can reset.')
+        st.write('The midpoint averages the YES bid and ask at the end of minute one. Ignore missing, crossed or wider than 15 cent spreads. The selected cutoff applies to both the minute-one midpoint and the latest snapshot. The earlier V3 estimate uses matching opening-target patterns and remains separate. Only the exact contract and candle ending 60 seconds after opening qualify. No orders are placed. Export often as storage can reset.')
 if __name__=='__main__':main()
