@@ -120,6 +120,64 @@ def card(name,p,q):
 
 KEYS=[n for n in NAMES if SERIES[n]!='NONE']
 
+def minute_quotes(markets,tid,start,done):
+    points={}
+    for market in markets:
+        if market.get('market_ticker')!=tid:continue
+        for bar in market.get('candlesticks',[]):
+            try:
+                minute,rem=divmod(bar['end_period_ts']-start,60)
+                if rem or not 1<=minute<=min(15,done):continue
+                p=quote_pair({f'yes_{side}_dollars':bar[f'yes_{side}']['close_dollars']
+                              for side in ('bid','ask')})
+                if p is not None:points[minute]=p
+            except (KeyError,TypeError,ValueError):continue
+    return points
+
+def load_minutes(name,start,done):
+    market=match(batch(candidates(name,start)),name,start)
+    if not market:return {}
+    tid=market['ticker']
+    response=requests.get(API+'/candlesticks',params={
+        'market_tickers':tid,'start_ts':start,'end_ts':start+60*done,
+        'period_interval':1},timeout=10)
+    response.raise_for_status()
+    return minute_quotes(response.json()['markets'],tid,start,done)
+
+def minute_chart(s,now):
+    with st.expander('Minute by minute · Kalshi',expanded=True):
+        a,b=st.columns(2)
+        name=a.selectbox('Market',KEYS,key='minute_market')
+        previous=b.selectbox('15-minute interval',['Current','Previous'],key='minute_period')=='Previous'
+        start=s-900 if previous else s
+        done=min(15,(now-start)//60)
+        st.caption(f'{name} · {clock(start)} – {clock(start+900)} ET · Kalshi midpoint at each minute close')
+        if not done:
+            st.caption('Minute 1 appears after the first minute closes.')
+            return
+        points,_,error=async_read(('minute',start,name,done),15 if now<start+1020 else 180,
+                                   load_minutes,name,start,done)
+        history=st.session_state.setdefault('minute_history',{})
+        for key in list(history):
+            if key[0]<s-900:history.pop(key)
+        values=history.setdefault((start,name),{})
+        if points:values.update(points)
+        if not values:
+            st.caption('Retrying minute data…' if error else 'Loading minute data…' if points is None else 'No verified minute quotes for this interval.')
+            return
+        lines=['<div class="mhminutes"><div class="mhrow mhhead"><span>Min</span><span>↑ UP</span><span></span><span>↓ DOWN</span></div>']
+        for i in range(1,done+1):
+            p=values.get(i)
+            up,down=pair(p)
+            bar='' if p is None else f'<div style="width:{up};height:100%;background:#64ebc3"></div>'
+            lines.append(f'<div class="mhrow"><span>{i:02}</span><b style="color:#64ebc3">{up}</b>'
+                         f'<div class="mhbar" style="background:{"#ffa097" if bar else "#31465c"}">{bar}</div>'
+                         f'<b style="color:#ffa097">{down}</b></div>')
+        st.markdown(''.join(lines)+'</div>',unsafe_allow_html=True)
+        if error:st.caption('Showing verified minutes while the feed reconnects.')
+        elif points is None:st.caption('Updating the latest minute…')
+        st.caption('These percentages track Kalshi. The bot’s opening estimate stays fixed below.')
+
 @st.fragment(run_every=2)
 def dashboard():
     now=int(time.time())
@@ -135,6 +193,7 @@ def dashboard():
     {clock(s)} – {clock(s+900)} ET &nbsp; · &nbsp; {left//60:02}:{left%60:02} left</div>""",unsafe_allow_html=True)
     st.caption('Manual only · Bot estimates stay fixed for 15 minutes. Kalshi shows the latest bid/ask midpoint. A dash means no verified estimate.')
     if not cur:st.caption('Refreshing Kalshi quotes…' if not error else 'Kalshi data unavailable. Retrying automatically.')
+    minute_chart(s,now)
     for group,names in GROUPS.items():
         cards=[]
         for n in names:
@@ -168,6 +227,11 @@ def main():
     .mhline{display:grid;grid-template-columns:1.25fr 1fr 1fr;align-items:center;text-align:right;line-height:1.8}
     .mhline span:first-child{text-align:left;color:#c4d3e7;font-size:14px}
     .mhsmall{color:#c4d3e7;font-size:12px;letter-spacing:1px;margin-top:6px}
+    .mhminutes{background:#102239;color:#d6e2ef;border-radius:14px;padding:10px 12px;font-variant-numeric:tabular-nums}
+    .mhrow{display:grid;grid-template-columns:26px 52px 1fr 62px;align-items:center;gap:5px;font-size:14px;line-height:1.85;text-align:right}
+    .mhrow span:first-child{text-align:left}
+    .mhhead{font-size:12px;letter-spacing:.4px}
+    .mhbar{height:10px;border-radius:6px;overflow:hidden}
     </style>""",unsafe_allow_html=True)
     st.title('Market Hub Simple')
     dashboard()
