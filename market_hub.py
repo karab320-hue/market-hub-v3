@@ -120,6 +120,48 @@ def card(name,p,q):
 
 KEYS=[n for n in NAMES if SERIES[n]!='NONE']
 
+# Settled Kalshi contracts Nov 25–Dec 22, 2026 ET. Each row is a minute,
+# each column a 5-point favorite band starting at 50. Cells are [wins, cases].
+HOLDS = {'UP': [[[1920, 3622], [1864, 3294], [1529, 2516], [1161, 1776], [700, 975], [486, 606], [166, 197], [60, 69], [20, 20], [4, 4]],
+        [[1341, 2654], [1456, 2524], [1368, 2245], [1355, 2017], [1111, 1556], [835, 1086], [492, 586], [250, 291], [104, 110], [11, 12]],
+        [[1126, 2167], [1252, 2157], [1290, 2060], [1270, 1879], [1124, 1599], [1005, 1287], [812, 990], [476, 546], [257, 278], [34, 36]],
+        [[935, 1812], [1074, 1854], [1152, 1862], [1201, 1752], [1156, 1623], [1036, 1317], [961, 1174], [740, 847], [476, 521], [145, 151]],
+        [[799, 1544], [961, 1639], [967, 1536], [1064, 1606], [1118, 1526], [1067, 1365], [1068, 1293], [923, 1054], [773, 825], [289, 295]],
+        [[768, 1377], [811, 1371], [868, 1393], [929, 1403], [1042, 1421], [1110, 1446], [1142, 1378], [1108, 1253], [998, 1068], [592, 611]],
+        [[607, 1147], [688, 1147], [803, 1272], [851, 1274], [957, 1349], [1099, 1384], [1147, 1395], [1152, 1299], [1271, 1376], [1037, 1061]],
+        [[506, 1011], [624, 1056], [661, 1065], [764, 1138], [869, 1210], [1010, 1288], [1094, 1333], [1271, 1455], [1493, 1624], [1570, 1604]],
+        [[419, 875], [493, 874], [555, 925], [680, 987], [748, 1070], [870, 1126], [1078, 1305], [1237, 1418], [1629, 1769], [2257, 2297]],
+        [[378, 739], [477, 828], [484, 799], [570, 857], [697, 967], [822, 1067], [970, 1162], [1091, 1246], [1605, 1719], [2936, 2993]],
+        [[331, 625], [352, 629], [407, 659], [467, 707], [560, 772], [643, 876], [860, 1050], [1105, 1257], [1641, 1754], [3467, 3537]],
+        [[261, 521], [318, 574], [286, 466], [379, 598], [457, 655], [532, 692], [722, 882], [925, 1070], [1513, 1618], [4129, 4204]],
+        [[208, 369], [237, 441], [239, 398], [270, 408], [373, 505], [432, 575], [551, 685], [786, 893], [1283, 1384], [4264, 4330]],
+        [[118, 239], [127, 221], [152, 245], [154, 240], [208, 303], [286, 371], [361, 443], [495, 571], [946, 1027], [3398, 3467]]],
+ 'DOWN': [[[1799, 3401], [1691, 2894], [1398, 2186], [990, 1443], [564, 775], [300, 375], [140, 161], [42, 50], [19, 20], [7, 7]],
+          [[1380, 2537], [1450, 2477], [1367, 2135], [1101, 1592], [925, 1289], [646, 827], [390, 468], [150, 167], [79, 83], [12, 12]],
+          [[1110, 2081], [1215, 2032], [1173, 1835], [1258, 1806], [1059, 1424], [800, 1042], [670, 808], [387, 424], [203, 220], [41, 42]],
+          [[934, 1691], [1106, 1842], [1053, 1662], [1089, 1598], [1105, 1480], [1020, 1318], [789, 949], [653, 743], [391, 418], [119, 121]],
+          [[802, 1513], [870, 1520], [984, 1548], [1072, 1530], [1103, 1474], [1040, 1345], [1050, 1254], [795, 906], [696, 742], [241, 243]],
+          [[675, 1281], [767, 1311], [888, 1368], [900, 1318], [1019, 1363], [1129, 1423], [1092, 1300], [1011, 1137], [952, 1016], [514, 525]],
+          [[616, 1155], [711, 1191], [763, 1195], [829, 1172], [940, 1288], [1057, 1305], [1123, 1348], [1106, 1237], [1162, 1227], [889, 907]],
+          [[518, 974], [585, 1013], [694, 1071], [786, 1094], [834, 1125], [899, 1111], [1124, 1332], [1098, 1264], [1388, 1470], [1410, 1433]],
+          [[442, 839], [532, 889], [623, 931], [655, 952], [741, 1018], [875, 1104], [984, 1180], [1181, 1352], [1500, 1597], [1976, 2011]],
+          [[364, 694], [450, 710], [498, 796], [531, 794], [727, 954], [762, 994], [875, 1079], [1125, 1260], [1645, 1750], [2691, 2743]],
+          [[306, 600], [341, 590], [420, 656], [493, 717], [555, 772], [717, 908], [814, 951], [987, 1126], [1590, 1702], [3387, 3447]],
+          [[276, 497], [318, 535], [348, 527], [375, 576], [442, 628], [544, 706], [714, 853], [874, 980], [1432, 1535], [4040, 4103]],
+          [[188, 358], [221, 367], [275, 429], [300, 429], [354, 499], [422, 538], [526, 646], [821, 900], [1303, 1389], [4190, 4261]],
+          [[120, 224], [125, 214], [125, 217], [168, 241], [230, 313], [262, 327], [334, 415], [451, 513], [947, 1016], [3377, 3427]]]}
+
+def hold_stat(minute,p):
+    if p is None or not 1<=minute<=14 or not 0<p<1 or pair(p)[0]==pair(p)[1]:
+        return '—','No leader or no remaining time'
+    side='UP' if p>.5 else 'DOWN'
+    band=min(9,(round(max(p,1-p)*10000)-5000)//500)
+    wins,total=HOLDS[side][minute-1][band]
+    if total<100:return '—','Fewer than 100 matches'
+    arrow='↑' if side=='UP' else '↓'
+    low=50+band*5
+    return f'{arrow} {wins/total:.1%}',f'{side} won {wins:,} of {total:,} times with a {low}% to under {low+5}% lead probability'
+
 def minute_quotes(markets,tid,start,done):
     points={}
     for market in markets:
@@ -165,18 +207,19 @@ def minute_chart(s,now):
         if not values:
             st.caption('Retrying minute data…' if error else 'Loading minute data…' if points is None else 'No verified minute quotes for this interval.')
             return
-        lines=['<div class="mhminutes"><div class="mhrow mhhead"><span>Min</span><span>↑ UP</span><span></span><span>↓ DOWN</span></div>']
+        lines=['<div class="mhminutes"><div class="mhrow mhhead"><span>Min</span><span>↑ UP</span><span></span><span>↓ DOWN</span><span>HOLD %</span></div>']
         for i in range(1,done+1):
             p=values.get(i)
             up,down=pair(p)
+            hold,detail=hold_stat(i,p)
             bar='' if p is None else f'<div style="width:{up};height:100%;background:#64ebc3"></div>'
             lines.append(f'<div class="mhrow"><span>{i:02}</span><b style="color:#64ebc3">{up}</b>'
                          f'<div class="mhbar" style="background:{"#ffa097" if bar else "#31465c"}">{bar}</div>'
-                         f'<b style="color:#ffa097">{down}</b></div>')
+                         f'<b style="color:#ffa097">{down}</b><b style="color:#ffe09c" title="{detail}">{hold}</b></div>')
         st.markdown(''.join(lines)+'</div>',unsafe_allow_html=True)
         if error:st.caption('Showing verified minutes while the feed reconnects.')
         elif points is None:st.caption('Updating the latest minute…')
-        st.caption('These percentages track Kalshi. The bot’s opening estimate stays fixed below.')
+        st.caption('Hold % shows how often the leading side (↑ UP or ↓ DOWN) won at settlement, even if it temporarily lost the lead. Based on the same minute and similar Kalshi odds across 25 markets.')
 
 @st.fragment(run_every=2)
 def dashboard():
@@ -215,6 +258,7 @@ def dashboard():
             cards.append(card(n,p,q))
         st.markdown(f'<h3>{group}</h3><div class="mhgrid">{"".join(cards)}</div>',unsafe_allow_html=True)
     with st.expander('How to read the numbers'):
+        st.write('Hold % uses 25,000 settled contracts from Nov 25–Dec 22, 2026 ET, grouped by minute, leading side and five-point odds range. For example, 72% UP uses UP readings from 70% to under 75%. Hover over a rate for the counts. A dash appears for missing quotes, ties, fewer than 100 matches or minute 15 when the interval ends. These historical rates do not guarantee the result.')
         st.write('UP includes finishing exactly at the target. DOWN means finishing below it. The bot compares the last two 45-minute target changes with past settled contracts, requiring 30 matching patterns and smoothing toward 50%. Kalshi percentages can change throughout the interval. Quotes with spreads over 15¢ are hidden. No dedicated 20-year contract is configured.')
         st.write('The suggested window covers minutes 3 and 4 after opening. It is a timing reminder only. No entry time is proven best. This dashboard cannot place orders.')
         st.write('Historical check · Dec 23–30, 2026 · The opening model was correct on 2,193 of 4,297 eligible directional calls (51.0%). This excludes tied estimates and requires a valid first-minute quote. It measures direction only, before trading costs.')
@@ -228,9 +272,10 @@ def main():
     .mhline span:first-child{text-align:left;color:#c4d3e7;font-size:14px}
     .mhsmall{color:#c4d3e7;font-size:12px;letter-spacing:1px;margin-top:6px}
     .mhminutes{background:#102239;color:#d6e2ef;border-radius:14px;padding:10px 12px;font-variant-numeric:tabular-nums}
-    .mhrow{display:grid;grid-template-columns:26px 52px 1fr 62px;align-items:center;gap:5px;font-size:14px;line-height:1.85;text-align:right}
+    .mhrow{display:grid;grid-template-columns:24px 49px minmax(0,1fr) 54px 70px;align-items:center;gap:5px;font-size:14px;line-height:1.85;text-align:right}
     .mhrow span:first-child{text-align:left}
     .mhhead{font-size:12px;letter-spacing:.4px}
+    @media(max-width:520px){.mhminutes{padding:8px 4px}.mhrow{grid-template-columns:22px 43px minmax(0,1fr) 50px 60px;gap:3px;font-size:12px}.mhhead{font-size:10px}}
     .mhbar{height:10px;border-radius:6px;overflow:hidden}
     </style>""",unsafe_allow_html=True)
     st.title('Market Hub Simple')
